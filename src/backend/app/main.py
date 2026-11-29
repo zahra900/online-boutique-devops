@@ -17,7 +17,7 @@ async def health():
 async def get_products():
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
-            response = await client.get(CATALOG_URL)
+            response = await client.get(f"{CATALOG_URL}/products")
             response.raise_for_status()
             return response.json()
 

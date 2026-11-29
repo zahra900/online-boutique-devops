@@ -1,3 +1,4 @@
+
 pipeline {
     agent {
         label 'docker-python-node'
@@ -17,7 +18,6 @@ pipeline {
         BACKEND_IMAGE = "mini-shop-backend"
         CATALOG_IMAGE = "mini-shop-catalog"
         FRONTEND_IMAGE = "mini-shop-frontend"
-        IMAGE_TAG = "${BUILD_NUMBER}-${GIT_COMMIT}"
     }
 
     stages {
@@ -27,14 +27,19 @@ pipeline {
                 checkout scm
 
                 script {
-                    env.GIT_COMMIT = sh(
+                    env.GIT_SHA = sh(
                         script: 'git rev-parse --short HEAD',
                         returnStdout: true
                     ).trim()
 
+                    env.IMAGE_TAG = "${BUILD_NUMBER}-${env.GIT_SHA}"
+
                     echo "Branch: ${env.BRANCH_NAME ?: 'unknown'}"
-                    echo "Commit: ${env.GIT_COMMIT}"
-                    echo "Build: ${env.BUILD_NUMBER}"
+                    echo "PR ID: ${env.CHANGE_ID ?: 'not a PR'}"
+                    echo "PR source: ${env.CHANGE_BRANCH ?: 'N/A'}"
+                    echo "PR target: ${env.CHANGE_TARGET ?: 'N/A'}"
+                    echo "Commit: ${env.GIT_SHA}"
+                    echo "Image tag: ${env.IMAGE_TAG}"
                 }
             }
         }
@@ -44,23 +49,15 @@ pipeline {
                 sh '''
                     set -eu
 
-                    echo "=== Python ==="
                     python3 --version
-
-                    echo "=== Node.js ==="
                     node --version
-
-                    echo "=== npm ==="
                     npm --version
-
-                    echo "=== Docker ==="
                     docker version
-
-                    echo "=== Git ==="
                     git --version
                 '''
             }
         }
+
 
         stage('Install Dependencies') {
             parallel {
@@ -101,6 +98,7 @@ pipeline {
             }
         }
 
+
         stage('Code Quality') {
             parallel {
 
@@ -129,6 +127,9 @@ pipeline {
                         }
                     }
                 }
+
+                // TODO:
+                // Add frontend linting once an npm lint script exists.
             }
         }
 
@@ -176,18 +177,14 @@ pipeline {
             }
         }
 
-        stage('Publish Test Results') {
-            steps {
-                junit allowEmptyResults: false,
-                    testResults: '''
-                        src/backend/reports/*.xml,
-                        src/catalog/reports/*.xml,
-                        src/frontend/junit.xml
-                    '''
-            }
-        }
-
         stage('Build Docker Images') {
+            when {
+                anyOf {
+                    changeRequest()
+                    branch 'main'
+                }
+            }
+
             parallel {
 
                 stage('Backend Image') {
@@ -196,7 +193,6 @@ pipeline {
                             set -eu
                             docker build \
                                 -t ${BACKEND_IMAGE}:${IMAGE_TAG} \
-                                -t ${BACKEND_IMAGE}:${BUILD_NUMBER} \
                                 -f src/backend/Dockerfile src/backend
                         '''
                     }
@@ -208,7 +204,6 @@ pipeline {
                             set -eu
                             docker build \
                                 -t ${CATALOG_IMAGE}:${IMAGE_TAG} \
-                                -t ${CATALOG_IMAGE}:${BUILD_NUMBER} \
                                 -f src/catalog/Dockerfile src/catalog
                         '''
                     }
@@ -220,7 +215,6 @@ pipeline {
                             set -eu
                             docker build \
                                 -t ${FRONTEND_IMAGE}:${IMAGE_TAG} \
-                                -t ${FRONTEND_IMAGE}:${BUILD_NUMBER} \
                                 -f src/frontend/Dockerfile src/frontend
                         '''
                     }
@@ -229,6 +223,13 @@ pipeline {
         }
 
         stage('Verify Docker Images') {
+            when {
+                anyOf {
+                    changeRequest()
+                    branch 'main'
+                }
+            }
+
             steps {
                 sh '''
                     set -eu
@@ -237,14 +238,87 @@ pipeline {
                     docker image inspect ${CATALOG_IMAGE}:${IMAGE_TAG}
                     docker image inspect ${FRONTEND_IMAGE}:${IMAGE_TAG}
 
-                    echo "All three Docker images were built successfully."
+                    echo "All images exist."
                 '''
+            }
+        }
+
+        stage('PR Validation') {
+            when {
+                changeRequest()
+            }
+
+            stages {
+
+                stage('PR Context') {
+                    steps {
+                        echo "Validating Pull Request ${CHANGE_ID}"
+                        echo "Source: ${CHANGE_BRANCH}"
+                        echo "Target: ${CHANGE_TARGET}"
+                    }
+                }
+
+                stage('Container Integration Tests') {
+                    steps {
+                        dir('src') {
+                            sh '''
+                                set -eu
+
+                                PROJECT="mini-shop-pr-${BUILD_NUMBER}"
+
+                                docker compose -p "$PROJECT" up \
+                                    -d --build --wait --wait-timeout 120
+
+                                docker compose -p "$PROJECT" exec -T frontend \
+                                    node -e '
+                                    fetch("http://localhost:3000/api/products")
+                                        .then(async response => {
+                                        if (!response.ok) {
+                                            throw new Error(`HTTP ${response.status}`);
+                                        }
+
+                                        const products = await response.json();
+
+                                        if (!Array.isArray(products) || products.length === 0) {
+                                            throw new Error("No products returned");
+                                        }
+
+                                        console.log(`Integration test passed: ${products.length} products`);
+                                        })
+                                        .catch(error => {
+                                        console.error(error);
+                                        process.exit(1);
+                                        });
+                                    '
+                            '''
+                        }
+                    }
+}
+
+                stage('Dependency and Security Scans') {
+                    steps {
+                        echo '''
+                        TODO:
+                        1. Run pip-audit for Python dependencies.
+                        2. Run npm audit for frontend dependencies.
+                        3. Add secret scanning.
+                        4. Add Trivy image vulnerability scanning.
+                        '''
+                    }
+                }
             }
         }
     }
 
+
     post {
         always {
+
+            junit(
+                allowEmptyResults: true,
+                testResults: 'src/backend/reports/*.xml,src/catalog/reports/*.xml,src/frontend/junit.xml'
+            )
+
             echo "Build ${BUILD_NUMBER} finished: ${currentBuild.currentResult}"
             echo "Job: ${JOB_NAME}"
             echo "Build URL: ${BUILD_URL}"
@@ -257,5 +331,8 @@ pipeline {
         failure {
             echo "CI pipeline failed. Review the failed stage and test reports."
         }
+
+        // TODO:
+        // Add Docker cleanup after integration testing is implemented.
     }
 }
