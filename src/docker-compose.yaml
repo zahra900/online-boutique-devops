@@ -1,7 +1,6 @@
 services:
   frontend:
-    build:
-      context: ./frontend
+    image: ${FRONTEND_IMAGE}:${IMAGE_TAG}
     ports:
       - "3000:3000"
     environment:
@@ -21,8 +20,7 @@ services:
       start_period: 5s
 
   backend:
-    build:
-      context: ./backend
+    image: ${BACKEND_IMAGE}:${IMAGE_TAG}
     ports:
       - "8000:8000"
     environment:
@@ -42,8 +40,7 @@ services:
       start_period: 5s
 
   catalog:
-    build:
-      context: ./catalog
+    image: ${CATALOG_IMAGE}:${IMAGE_TAG}
     ports:
       - "8001:8001"
     healthcheck:

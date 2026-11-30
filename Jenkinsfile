@@ -1,4 +1,3 @@
-
 pipeline {
     agent {
         label 'docker-python-node'
@@ -15,24 +14,29 @@ pipeline {
     }
 
     environment {
-        BACKEND_IMAGE = "mini-shop-backend"
-        CATALOG_IMAGE = "mini-shop-catalog"
-        FRONTEND_IMAGE = "mini-shop-frontend"
+        BACKEND_IMAGE  = 'mini-shop-backend'
+        CATALOG_IMAGE  = 'mini-shop-catalog'
+        FRONTEND_IMAGE = 'mini-shop-frontend'
+
+        ENABLE_RELEASE_PIPELINE = 'false'
     }
 
     stages {
-
         stage('Checkout') {
             steps {
                 checkout scm
 
                 script {
                     env.GIT_SHA = sh(
-                        script: 'git rev-parse --short HEAD',
+                        script: 'git rev-parse HEAD',
                         returnStdout: true
                     ).trim()
 
-                    env.IMAGE_TAG = "${BUILD_NUMBER}-${env.GIT_SHA}"
+                    env.IMAGE_TAG = "${BUILD_NUMBER}-${env.GIT_SHA.take(12)}"
+
+                    if (env.CHANGE_ID) {
+                        env.CI_COMPOSE_PROJECT = "mini-shop-pr-${BUILD_NUMBER}"
+                    }
 
                     echo "Branch: ${env.BRANCH_NAME ?: 'unknown'}"
                     echo "PR ID: ${env.CHANGE_ID ?: 'not a PR'}"
@@ -53,11 +57,11 @@ pipeline {
                     node --version
                     npm --version
                     docker version
+                    docker compose version
                     git --version
                 '''
             }
         }
-
 
         stage('Install Dependencies') {
             parallel {
@@ -98,7 +102,6 @@ pipeline {
             }
         }
 
-
         stage('Code Quality') {
             parallel {
 
@@ -128,12 +131,11 @@ pipeline {
                     }
                 }
 
-                // TODO:
-                // Add frontend linting once an npm lint script exists.
+                // TODO: Add frontend linting when an npm lint script exists.
             }
         }
 
-        stage('Unit Tests') {
+        stage('Unit Tests and Coverage') {
             parallel {
 
                 stage('Backend Tests') {
@@ -142,7 +144,11 @@ pipeline {
                             sh '''
                                 set -eu
                                 mkdir -p reports
+
                                 .venv/bin/python -m pytest -v \
+                                    --cov=app \
+                                    --cov-report=term-missing \
+                                    --cov-report=xml:reports/backend-coverage.xml \
                                     --junitxml=reports/backend-results.xml
                             '''
                         }
@@ -155,7 +161,11 @@ pipeline {
                             sh '''
                                 set -eu
                                 mkdir -p reports
+
                                 .venv/bin/python -m pytest -v \
+                                    --cov=app \
+                                    --cov-report=term-missing \
+                                    --cov-report=xml:reports/catalog-coverage.xml \
                                     --junitxml=reports/catalog-results.xml
                             '''
                         }
@@ -165,17 +175,29 @@ pipeline {
                 stage('Frontend Tests') {
                     steps {
                         dir('src/frontend') {
-                            sh '''
-                                set -eu
-                                npm test -- --ci \
-                                    --reporters=default \
-                                    --reporters=jest-junit
-                            '''
+                            sh 'mkdir -p reports'
+
+                            withEnv([
+                                'JEST_JUNIT_OUTPUT_DIR=reports',
+                                'JEST_JUNIT_OUTPUT_NAME=frontend-results.xml'
+                            ]) {
+                                sh '''
+                                    set -eu
+
+                                    npm test -- --ci \
+                                        --coverage \
+                                        --coverageReporters=text \
+                                        --coverageReporters=lcov \
+                                        --reporters=default \
+                                        --reporters=jest-junit
+                                '''
+                            }
                         }
                     }
                 }
             }
         }
+
 
         stage('Build Docker Images') {
             when {
@@ -238,7 +260,7 @@ pipeline {
                     docker image inspect ${CATALOG_IMAGE}:${IMAGE_TAG}
                     docker image inspect ${FRONTEND_IMAGE}:${IMAGE_TAG}
 
-                    echo "All images exist."
+                    echo "All three Docker images exist."
                 '''
             }
         }
@@ -264,51 +286,183 @@ pipeline {
                             sh '''
                                 set -eu
 
-                                PROJECT="mini-shop-pr-${BUILD_NUMBER}"
+                                docker compose \
+                                    -p "$CI_COMPOSE_PROJECT" \
+                                    up -d \
+                                    --wait \
+                                    --wait-timeout 120 \
+                                    --pull never
 
-                                docker compose -p "$PROJECT" up \
-                                    -d --build --wait --wait-timeout 120
-
-                                docker compose -p "$PROJECT" exec -T frontend \
+                                docker compose \
+                                    -p "$CI_COMPOSE_PROJECT" \
+                                    exec -T frontend \
                                     node -e '
-                                    fetch("http://localhost:3000/api/products")
-                                        .then(async response => {
-                                        if (!response.ok) {
-                                            throw new Error(`HTTP ${response.status}`);
-                                        }
+                                        fetch("http://localhost:3000/api/products")
+                                            .then(async response => {
+                                                if (!response.ok) {
+                                                    throw new Error(`HTTP ${response.status}`);
+                                                }
 
-                                        const products = await response.json();
+                                                const products = await response.json();
 
-                                        if (!Array.isArray(products) || products.length === 0) {
-                                            throw new Error("No products returned");
-                                        }
+                                                if (!Array.isArray(products) || products.length === 0) {
+                                                    throw new Error("No products returned");
+                                                }
 
-                                        console.log(`Integration test passed: ${products.length} products`);
-                                        })
-                                        .catch(error => {
-                                        console.error(error);
-                                        process.exit(1);
-                                        });
+                                                console.log(
+                                                    `Integration test passed: ${products.length} products`
+                                                );
+                                            })
+                                            .catch(error => {
+                                                console.error(error);
+                                                process.exit(1);
+                                            });
                                     '
                             '''
                         }
                     }
-}
-
-                stage('Dependency and Security Scans') {
-                    steps {
-                        echo '''
-                        TODO:
-                        1. Run pip-audit for Python dependencies.
-                        2. Run npm audit for frontend dependencies.
-                        3. Add secret scanning.
-                        4. Add Trivy image vulnerability scanning.
-                        '''
-                    }
                 }
             }
         }
+
+
+        stage('Publish Images to ECR') {
+            when {
+                allOf {
+                    branch 'main'
+                    expression {
+                        env.ENABLE_RELEASE_PIPELINE == 'true'
+                    }
+                }
+            }
+
+            steps {
+                echo 'TODO: Authenticate with AWS ECR and push the three images.'
+                error('ECR publishing is not implemented yet.')
+            }
+        }
+
+
+        stage('Verify Published Images') {
+            when {
+                allOf {
+                    branch 'main'
+                    expression {
+                        env.ENABLE_RELEASE_PIPELINE == 'true'
+                    }
+                }
+            }
+
+            steps {
+                echo 'TODO: Verify the three images in ECR.'
+                error('ECR image verification is not implemented yet.')
+            }
+        }
+
+
+        stage('Capture Image Digests') {
+            when {
+                allOf {
+                    branch 'main'
+                    expression {
+                        env.ENABLE_RELEASE_PIPELINE == 'true'
+                    }
+                }
+            }
+
+            steps {
+                echo 'TODO: Capture and save the ECR image digests.'
+                error('Image digest capture is not implemented yet.')
+            }
+        }
+
+
+        stage('Deploy to Staging') {
+            when {
+                allOf {
+                    branch 'main'
+                    expression {
+                        env.ENABLE_RELEASE_PIPELINE == 'true'
+                    }
+                }
+            }
+
+            steps {
+                echo 'TODO: Deploy the verified image digests to the staging environment.'
+                error('Staging deployment is not implemented yet.')
+            }
+        }
+
+        stage('Staging Smoke Tests') {
+            when {
+                allOf {
+                    branch 'main'
+                    expression {
+                        env.ENABLE_RELEASE_PIPELINE == 'true'
+                    }
+                }
+            }
+
+            steps {
+                echo 'TODO: Run smoke tests against staging.'
+                error('Staging smoke tests are not implemented yet.')
+            }
+        }
+
+
+        stage('Production Approval') {
+            when {
+                allOf {
+                    branch 'main'
+                    expression {
+                        env.ENABLE_RELEASE_PIPELINE == 'true'
+                    }
+                }
+            }
+
+            steps {
+                input(
+                    message: "Staging checks passed. Deploy ${IMAGE_TAG} to production?",
+                    ok: 'Approve production deployment'
+                )
+            }
+        }
+
+
+        stage('Deploy to Production') {
+            when {
+                allOf {
+                    branch 'main'
+                    expression {
+                        env.ENABLE_RELEASE_PIPELINE == 'true'
+                    }
+                }
+            }
+
+            steps {
+                echo 'TODO: Deploy the same image digests to production.'
+                error('Production deployment is not implemented yet.')
+            }
+        }
+
+
+        stage('Production Verification') {
+            when {
+                allOf {
+                    branch 'main'
+                    expression {
+                        env.ENABLE_RELEASE_PIPELINE == 'true'
+                    }
+                }
+            }
+
+            steps {
+                echo 'TODO: Verify production health and application functionality.'
+                error('Production verification is not implemented yet.')
+            }
+        }
     }
+
 
 
     post {
@@ -316,8 +470,44 @@ pipeline {
 
             junit(
                 allowEmptyResults: true,
-                testResults: 'src/backend/reports/*.xml,src/catalog/reports/*.xml,src/frontend/junit.xml'
+                testResults: '''
+                    src/backend/reports/backend-results.xml,
+                    src/catalog/reports/catalog-results.xml,
+                    src/frontend/reports/frontend-results.xml
+                '''
             )
+
+            archiveArtifacts(
+                artifacts: '''
+                    src/backend/reports/**,
+                    src/catalog/reports/**,
+                    src/frontend/reports/**,
+                    src/frontend/coverage/lcov.info
+                ''',
+                allowEmptyArchive: true
+            )
+
+            script {
+                if (env.CI_COMPOSE_PROJECT?.trim()) {
+                    dir('src') {
+                        sh '''
+                            docker compose \
+                                -p "$CI_COMPOSE_PROJECT" \
+                                down --volumes --remove-orphans || true
+                        '''
+                    }
+                }
+
+                if (env.CHANGE_ID?.trim()) {
+                    sh '''
+                        docker image rm \
+                            ${BACKEND_IMAGE}:${IMAGE_TAG} \
+                            ${CATALOG_IMAGE}:${IMAGE_TAG} \
+                            ${FRONTEND_IMAGE}:${IMAGE_TAG} \
+                            || true
+                    '''
+                }
+            }
 
             echo "Build ${BUILD_NUMBER} finished: ${currentBuild.currentResult}"
             echo "Job: ${JOB_NAME}"
@@ -325,14 +515,19 @@ pipeline {
         }
 
         success {
-            echo "CI pipeline passed successfully."
+            script {
+                if (env.BRANCH_NAME == 'main') {
+                    echo 'Main branch CI passed. Release and deployment stages remain disabled.'
+                } else if (env.CHANGE_ID) {
+                    echo 'Pull request validation passed.'
+                } else {
+                    echo 'Feature branch CI passed.'
+                }
+            }
         }
 
         failure {
-            echo "CI pipeline failed. Review the failed stage and test reports."
+            echo 'Pipeline failed. Review the failed stage and test reports.'
         }
-
-        // TODO:
-        // Add Docker cleanup after integration testing is implemented.
     }
 }
