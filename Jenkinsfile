@@ -325,6 +325,65 @@ pipeline {
             }
         }
 
+        stage('Authenticate to AWS ECR') {
+            when {
+                allOf {
+                    branch 'main'
+                    expression {
+                        env.ENABLE_RELEASE_PIPELINE == 'true'
+                    }
+                }
+            }
+
+            steps {
+                withCredentials([
+                    string(
+                      credentialsId: 'aws-access-key-id',
+                      variable: 'AWS_ACCESS_KEY_ID'
+                    ),
+                    string(
+                      credentialsId: 'aws-secret-access-key',
+                      variable: 'AWS_SECRET_ACCESS_KEY'
+                    ),
+                ]) {
+                    sh '''
+                        set -eu
+
+                        export AWS_DEFAULT_REGION=eu-west-3
+
+                        aws sts get-caller-identity
+
+                        aws ecr get-login-password \
+                            --region "$AWS_DEFAULT_REGION" \
+                        | docker login \
+                            --username AWS \
+                            --password-stdin \
+                            590184020603.dkr.ecr.eu-west-3.amazonaws.com
+                    '''
+                }
+            }
+
+        }
+        stage('Tag Docker images') {
+            when {
+                allOf {
+                    branch 'main'
+                    expression {
+                        env.ENABLE_RELEASE_PIPELINE == 'true'
+                    }
+                }
+            }
+
+            steps {
+               sh '''
+                    set -eu
+
+                    docker tag ${BACKEND_IMAGE}:${IMAGE_TAG} 590184020603.dkr.ecr.eu-west-3.amazonaws.com/${BACKEND_IMAGE}:${IMAGE_TAG}
+                    docker tag ${CATALOG_IMAGE}:${IMAGE_TAG} 590184020603.dkr.ecr.eu-west-3.amazonaws.com/${CATALOG_IMAGE}:${IMAGE_TAG}
+                    docker tag ${FRONTEND_IMAGE}:${IMAGE_TAG} 590184020603.dkr.ecr.eu-west-3.amazonaws.com/${FRONTEND_IMAGE}:${IMAGE_TAG}
+                '''
+            }
+        }
 
         stage('Publish Images to ECR') {
             when {
@@ -337,8 +396,14 @@ pipeline {
             }
 
             steps {
-                echo 'TODO: Authenticate with AWS ECR and push the three images.'
-                error('ECR publishing is not implemented yet.')
+                 sh '''
+                    set -eu
+
+                    docker push 590184020603.dkr.ecr.eu-west-3.amazonaws.com/${BACKEND_IMAGE}:${IMAGE_TAG}
+                    docker push 590184020603.dkr.ecr.eu-west-3.amazonaws.com/${CATALOG_IMAGE}:${IMAGE_TAG}
+                    docker push 590184020603.dkr.ecr.eu-west-3.amazonaws.com/${FRONTEND_IMAGE}:${IMAGE_TAG}
+                '''
+                
             }
         }
 
